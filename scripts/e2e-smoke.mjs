@@ -5,8 +5,8 @@
 import { chromium } from 'playwright';
 import http from 'http';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import { mkdtempSync, rmSync } from 'fs';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import os from 'os';
 
 const DIST = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist');
@@ -21,12 +21,43 @@ const ARTICLE = `<!doctype html><title>Spiel E2E Article</title><body>
     ${Array.from({ length: 12 }, (_, i) =>
       `<p>Paragraph ${i + 1}: The diffusion of general purpose technologies follows a protracted course. Several decades elapsed before factory reorganization unlocked the dynamo's full potential, a pattern with striking relevance to modern computing infrastructure today.</p>`).join('\n')}
   </article></body>`;
+
+// Generate a tiny valid PDF at runtime. Keeping the fixture local is essential: this
+// regression specifically guards the file:// CORS bug where the injected extractor ran
+// with origin "null" and fetch(location.href) failed even with file access enabled.
+function writeMiniPdf(file) {
+  const stream = 'BT /F1 18 Tf 72 720 Td (Spiel local PDF extraction works.) Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((body, index) => {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(pdf);
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  writeFileSync(file, pdf, 'binary');
+}
+
 const server = http.createServer((_, res) => { res.setHeader('content-type', 'text/html'); res.end(ARTICLE); });
 await new Promise(r => server.listen(8931, '127.0.0.1', r));
 
 const userDir = mkdtempSync(path.join(os.tmpdir(), 'spiel-e2e-'));
+const localPdf = path.join(userDir, 'spiel-local-test.pdf');
+writeMiniPdf(localPdf);
+const executablePath = process.env.SPIEL_PLAYWRIGHT_EXECUTABLE;
 const ctx = await chromium.launchPersistentContext(userDir, {
-  channel: 'chromium', // full build — its new-headless supports MV3 extensions (headless shell does not)
+  ...(executablePath
+    ? { executablePath }
+    : { channel: 'chromium' }), // full build — new-headless supports MV3 extensions
   headless: true,
   args: [`--disable-extensions-except=${DIST}`, `--load-extension=${DIST}`],
 });
@@ -77,6 +108,45 @@ try {
   if (extract?.sentences?.length >= 5 && !/\w\.\w/.test(extract.sentences[1] || ''))
     ok('article extraction', `${extract.sentences.length} sentences, title "${extract.title}"`);
   else bad('article extraction', JSON.stringify(extract).slice(0, 200));
+
+  // 4. Local file:// PDF extraction. The background must route this through the
+  // extension-owned offscreen document; injected content scripts cannot fetch file URLs.
+  const fileAccess = await popup.evaluate(() => new Promise(resolve =>
+    chrome.extension.isAllowedFileSchemeAccess(resolve)));
+  if (!fileAccess) {
+    bad('local PDF file access', 'Chrome did not grant file:// access to the unpacked extension');
+  } else {
+    // Force a cold path. Popup prewarm may have created the offscreen document already;
+    // closing it here makes the test cover concurrent create + immediate PLAY readiness.
+    await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'STOP' })).catch(() => {});
+    for (let i = 0; i < 30; i++) {
+      const count = await popup.evaluate(async () =>
+        (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length);
+      if (count === 0) break;
+      await popup.waitForTimeout(50);
+    }
+
+    const pdfPage = await ctx.newPage();
+    await pdfPage.goto(pathToFileURL(localPdf).href, { waitUntil: 'load' });
+    await pdfPage.bringToFront();
+    await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'PLAY', voice: 'af_heart', speed: 1 }));
+
+    let pdfState = null;
+    for (let i = 0; i < 30; i++) {
+      await popup.waitForTimeout(200);
+      pdfState = (await popup.evaluate(async () =>
+        (await chrome.runtime.sendMessage({ type: 'GET_STATUS' }))?.state)) || null;
+      if (pdfState?.article?.sentences?.length || pdfState?.status === 'error') break;
+    }
+    const extracted = pdfState?.article?.sentences?.join(' ') || '';
+    extracted.includes('Spiel local PDF extraction works')
+      ? ok('local file:// PDF extraction', `${pdfState.article.sentences.length} sentence(s)`)
+      : bad('local file:// PDF extraction', pdfState?.errorMessage || `status: ${pdfState?.status || 'unknown'}`);
+
+    await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'STOP' })).catch(() => {});
+    await pdfPage.close();
+    await article.bringToFront();
+  }
 
   // 5. Full audio pipeline vs the LIVE local engine (fetch → offscreen → playing)
   const engineUp = await popup.evaluate(async () => {

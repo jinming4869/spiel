@@ -34,6 +34,7 @@
 **4. New permission or host access?**
 - [ ] Least-privilege: can a same-origin content-script `fetch` avoid a broad `host_permissions`? (It usually can.)
 - [ ] `file:///*` requires the user to enable "Allow access to file URLs" — handle the failure with a clear message, don't just throw
+- [ ] Permission alone is not enough: an injected script in Chrome's PDF viewer has origin `null`, so fetch local bytes from an extension-owned context (service worker/offscreen), not the injected content script
 - [ ] Update the README/privacy section if the permission story changes
 
 **5. Bundling a third-party ESM lib (pdf.js, etc.) as IIFE?**
@@ -148,6 +149,20 @@
 - **Root cause (2):** (a) Chrome 150 turned `outputLanguage` from optional into effectively required — the API contract tightened between versions; (b) our catch logged the raw thrown object, which prints as `[object Object]`, hiding the reason.
 - **Fix:** `outputLanguage: 'en'` on every `Summarizer.create()`; error logging prints `e.ui`/`name: message` before the raw object; `NotSupportedError` mapped to a human message.
 - **Rules:** (1) treat browser AI/platform APIs as moving targets — a console *warning* today is a *rejection* next release; set all attestation-type params explicitly. (2) Never `console.error(obj)` a thrown plain object — always log a string form first; diagnosis speed depends on it.
+
+### E13 — Local PDFs falsely reported as corrupted: origin-null `file://` fetch
+- **Symptom:** pressing Play on a healthy local PDF showed *“Could not read this PDF. It may be password-protected or corrupted.”* The same file opened normally, had a selectable text layer, and parsed successfully with pdf.js outside Chrome.
+- **Root cause:** `pdf-content.ts` was injected into Chrome's built-in PDF viewer and called `fetch(location.href)`. For a local `file://` PDF that execution context has origin `null`; Chrome blocks the fetch by CORS even when `chrome.extension.isAllowedFileSchemeAccess()` is `true`. The caught `TypeError: Failed to fetch` was collapsed to the generic `pdf-parse` message, wrongly blaming the document.
+- **Mistake class:** **Correct permission, wrong execution context.** Host permission says the extension may access a resource; it does not make every injected page context a privileged extension origin.
+- **Fix:** route local PDFs through the existing extension-owned offscreen document. It lazily imports `pdf-extractor.js`, fetches the file under the extension origin, parses it with the shared pdf.js extraction module, and returns sentences to the background. Remote PDFs keep the injected same-origin path, so no broad web host permission is added. The build verifier now requires the lazy bundle, and E2E generates a real local PDF fixture and exercises the full `PLAY` route.
+- **Rule:** for local-file capability, test the actual read from the exact runtime context; never infer fetch capability from the permission toggle alone. Keep privileged file I/O in an extension-owned context.
+
+### E14 — First PDF Play still failed: offscreen context existed before its listener was ready
+- **Symptom:** the new offscreen PDF extractor passed after any earlier playback/prewarm, but a cold profile that opened a PDF and immediately pressed Play still returned `pdf-parse`. A direct request after waiting for the offscreen context succeeded in ~400 ms.
+- **Root cause:** popup prewarm and `startPlayback()` called `ensureOffscreen()` concurrently. The old helper treated either `getContexts().length > 0` or Chrome's concurrent-create exception as readiness. Chrome can expose the offscreen document context before `offscreen.js` has registered `runtime.onMessage`; the immediate `OFFSCREEN_EXTRACT_PDF` message therefore had no ready receiver.
+- **Mistake class:** **Existence mistaken for readiness.** A process/document appearing in a registry does not prove its application protocol is listening.
+- **Fix:** all callers now share one `offscreenCreatePromise`, and readiness is defined by an explicit `OFFSCREEN_PING` round-trip. Fire-and-forget callers log setup failures. The local-PDF E2E closes any prewarmed offscreen document before Play so it always covers the cold race.
+- **Rule:** when creating an async worker, frame, sidecar, or offscreen document, gate work on an application-level readiness handshake, not process/context existence.
 
 ---
 
