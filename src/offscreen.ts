@@ -15,6 +15,33 @@ let isStopped = false;
 let playToken = 0;
 let currentGenId = 0;
 
+interface PdfExtractionResult {
+  title: string;
+  sentences: string[];
+  totalWords: number;
+}
+
+interface PdfExtractorModule {
+  extractPdfFromUrl(url: string, fallbackTitle?: string): Promise<PdfExtractionResult>;
+}
+
+// pdf.js is ~1 MB and local PDF extraction is uncommon compared with audio playback.
+// Load its separate bundle only when a file:// PDF actually needs parsing.
+let pdfExtractorModule: Promise<PdfExtractorModule> | null = null;
+function getPdfExtractor(): Promise<PdfExtractorModule> {
+  if (!pdfExtractorModule) {
+    pdfExtractorModule = import(chrome.runtime.getURL('pdf-extractor.js')) as Promise<PdfExtractorModule>;
+  }
+  return pdfExtractorModule;
+}
+
+async function extractLocalPdf(url: string, fallbackTitle: string): Promise<PdfExtractionResult> {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'file:') throw new Error('offscreen PDF extraction only accepts file:// URLs');
+  const extractor = await getPdfExtractor();
+  return extractor.extractPdfFromUrl(url, fallbackTitle);
+}
+
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -69,6 +96,24 @@ async function playAudio(audioBase64: string, genId: number): Promise<void> {
 }
 
 chrome.runtime.onMessage.addListener((msg: any, _sender, sendResponse) => {
+  if (msg.type === 'OFFSCREEN_PING') {
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === 'OFFSCREEN_EXTRACT_PDF') {
+    extractLocalPdf(String(msg.url || ''), String(msg.fallbackTitle || 'PDF'))
+      .then((result) => {
+        if (!result.sentences.length) sendResponse({ error: 'pdf-empty' });
+        else sendResponse(result);
+      })
+      .catch((e) => {
+        err('Local PDF extraction failed:', e);
+        sendResponse({ error: 'pdf-parse', message: String(e?.message || e) });
+      });
+    return true; // async response
+  }
+
   if (msg.type === 'OFFSCREEN_PLAY') {
     const genId = msg.genId ?? 0;
     playAudio(msg.audioBase64, genId)

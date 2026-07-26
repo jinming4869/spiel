@@ -137,22 +137,46 @@ const stateReady: Promise<void> = (async () => {
 
 // ── Offscreen document management ────────────────────────────────────────────
 
-async function ensureOffscreen(): Promise<void> {
+let offscreenCreatePromise: Promise<void> | null = null;
+
+async function offscreenResponds(): Promise<boolean> {
   try {
-    const existing = await (chrome.runtime as any).getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
-    if (existing && existing.length > 0) return;
-  } catch {}
-  try {
-    await (chrome.offscreen as any).createDocument({
-      url: 'offscreen.html',
-      reasons: ['AUDIO_PLAYBACK'],
-      justification: 'Playing TTS audio via Kokoro local AI model',
-    });
-    log('Offscreen document created');
-  } catch (e) {
-    // A concurrent create can throw "Only a single offscreen document may be created" — fine.
-    log('ensureOffscreen note:', e);
+    const response = await chrome.runtime.sendMessage({ type: 'OFFSCREEN_PING' });
+    return response?.ok === true;
+  } catch { return false; }
+}
+
+async function waitForOffscreenReady(): Promise<void> {
+  // getContexts() can see the document before offscreen.js has registered its listener.
+  // A message round-trip is the only readiness signal strong enough for immediate use.
+  for (let i = 0; i < 80; i++) {
+    if (await offscreenResponds()) return;
+    await new Promise(r => setTimeout(r, 25));
   }
+  throw new Error('Offscreen document did not answer readiness ping');
+}
+
+async function ensureOffscreen(): Promise<void> {
+  if (await offscreenResponds()) return;
+
+  // Popup prewarm, PDF extraction and audio playback can all arrive together. Every
+  // caller must await the SAME creation promise; merely swallowing Chrome's
+  // "Only a single offscreen document" error leaves later messages with no receiver.
+  if (!offscreenCreatePromise) {
+    offscreenCreatePromise = (async () => {
+      if (!(await hasOffscreen())) {
+        await (chrome.offscreen as any).createDocument({
+          url: 'offscreen.html',
+          reasons: ['AUDIO_PLAYBACK', 'DOM_PARSER'],
+          justification: 'Playing local TTS audio and parsing local PDFs for read-aloud',
+        });
+      }
+      await waitForOffscreenReady();
+      log('Offscreen document ready');
+    })().finally(() => { offscreenCreatePromise = null; });
+  }
+
+  await offscreenCreatePromise;
 }
 
 async function closeOffscreen(): Promise<void> {
@@ -185,21 +209,48 @@ async function ensureContentScript(tabId: number): Promise<void> {
 // pdf.js-powered extractor (only PDF tabs pay the ~1 MB cost), which fetches the
 // PDF's own bytes same-origin and parses the text locally — nothing leaves the Mac.
 // Returns { title, sentences, totalWords } or { error: <code> } for a friendly message.
-async function extractPdfFromTab(tabId: number, url: string): Promise<any> {
+async function fileSchemeAccessAllowed(): Promise<boolean> {
+  try {
+    return await new Promise<boolean>((resolve) => {
+      chrome.extension.isAllowedFileSchemeAccess((allowed) => resolve(Boolean(allowed)));
+    });
+  } catch { return false; }
+}
+
+async function extractPdfFromTab(tabId: number, url: string, fallbackTitle = 'PDF'): Promise<any> {
+  // An injected script in Chrome's built-in viewer has origin "null" for local PDFs;
+  // fetch(file://...) is therefore blocked by CORS even when file access is enabled.
+  // Route file URLs through our extension-owned offscreen document, whose origin and
+  // host permission allow it to fetch the bytes safely. Remote PDFs keep the same-origin
+  // injected path so Spiel does not need broad http/https host permissions.
+  if (url.startsWith('file://')) {
+    if (!(await fileSchemeAccessAllowed())) return { error: 'pdf-fileaccess' };
+    try {
+      await ensureOffscreen();
+      const result = await chrome.runtime.sendMessage({
+        type: 'OFFSCREEN_EXTRACT_PDF',
+        url,
+        fallbackTitle,
+      });
+      return result ?? { error: 'pdf-parse', message: 'No response from local PDF extractor' };
+    } catch (e) {
+      err('Local PDF extraction failed:', e);
+      return { error: 'pdf-parse', message: String((e as any)?.message || e) };
+    }
+  }
+
   try {
     await chrome.scripting.executeScript({ target: { tabId }, files: ['pdf-content.js'] });
   } catch (e) {
-    // file:// injection fails when "Allow access to file URLs" is off; also fails on
-    // sandboxed viewers we can't script.
     err('PDF extractor injection failed:', e);
-    return { error: url.startsWith('file://') ? 'pdf-fileaccess' : 'pdf-inject' };
+    return { error: 'pdf-inject' };
   }
   try {
     const res = await chrome.tabs.sendMessage(tabId, { type: 'EXTRACT_PDF' });
     return res ?? { error: 'pdf-parse' };
   } catch (e) {
     err('PDF extraction message failed:', e);
-    return { error: 'pdf-parse' };
+    return { error: 'pdf-parse', message: String((e as any)?.message || e) };
   }
 }
 
@@ -212,7 +263,7 @@ function pdfErrorMessage(code: string, _url: string): string {
     case 'pdf-inject':
       return 'Chrome won’t let extensions read this PDF viewer. Try downloading the PDF and opening the file directly.';
     default:
-      return 'Could not read this PDF. It may be password-protected or corrupted.';
+      return 'Spiel could not parse this PDF. It may be unsupported, incomplete, or temporarily unavailable.';
   }
 }
 
@@ -268,7 +319,7 @@ async function prewarmActiveTab(): Promise<void> {
   const now = Date.now();
   if (now - lastPrewarm < 5000) return;
   lastPrewarm = now;
-  ensureOffscreen();
+  ensureOffscreen().catch(e => log('Offscreen prewarm failed:', e));
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return;
@@ -462,11 +513,11 @@ function stopHighlight(): void {
 
 // Shared extraction for a tab (articles AND PDFs) — used by playback and Summarize.
 // Pure: no state mutation, no generation checks; callers re-validate after the await.
-async function extractArticleForTab(tabId: number, url: string):
+async function extractArticleForTab(tabId: number, url: string, tabTitle = 'PDF'):
     Promise<{ ok: true; data: any } | { ok: false; error: string }> {
   // PDFs by URL: Chrome's viewer hides the text from the DOM, so extract from bytes.
   if (url.toLowerCase().endsWith('.pdf')) {
-    const pdf = await extractPdfFromTab(tabId, url);
+    const pdf = await extractPdfFromTab(tabId, url, tabTitle);
     if (pdf?.error) return { ok: false, error: pdfErrorMessage(pdf.error, url) };
     return { ok: true, data: pdf };
   }
@@ -489,7 +540,7 @@ async function extractArticleForTab(tabId: number, url: string):
 
   if (data?.error === 'pdf') {
     // A PDF served without a .pdf URL (detected in-page). Extract from bytes.
-    const pdf = await extractPdfFromTab(tabId, url);
+    const pdf = await extractPdfFromTab(tabId, url, tabTitle);
     if (pdf?.error) return { ok: false, error: pdfErrorMessage(pdf.error, url) };
     return { ok: true, data: pdf };
   }
@@ -520,7 +571,7 @@ async function startPlayback(voice: string, speed: number, selectionText?: strin
   const t0 = Date.now();
   sessionStartT = t0;
   log('startPlayback', { voice, speed, isSelection: !!selectionText, selectionTitle });
-  ensureOffscreen(); // fire early, in parallel with extraction — it's needed before first audio
+  ensureOffscreen().catch(e => log('Early offscreen setup failed:', e)); // needed before first audio
 
   // Tear down any previous session cleanly — including audio already sounding.
   // Without OFFSCREEN_STOP the old sentence keeps talking over the new session's
@@ -553,7 +604,7 @@ async function startPlayback(voice: string, speed: number, selectionText?: strin
     // the full article and play from that sentence onward (with page highlighting),
     // instead of stopping when the selected fragment ends. Falls back to isolated
     // selection playback when the selection can't be found in the extraction.
-    const ext = await extractArticleForTab(currentTabId, tab.url || '');
+    const ext = await extractArticleForTab(currentTabId, tab.url || '', tab.title || 'PDF');
     if (myGen !== generation) return;
     if (ext.ok) {
       const idx = findSentenceContaining(ext.data.sentences, selectionText);
@@ -583,7 +634,7 @@ async function startPlayback(voice: string, speed: number, selectionText?: strin
     // down, the first clip fetch fails fast and the error path diagnoses it.
     articleData = { title: selectionTitle || 'Selection', sentences, totalWords: selectionText.split(/\s+/).length, isSelection: true };
   } else if (!selectionText) {
-    const ext = await extractArticleForTab(currentTabId, tab.url || '');
+    const ext = await extractArticleForTab(currentTabId, tab.url || '', tab.title || 'PDF');
     if (myGen !== generation) return; // user started something else meanwhile
     if (!ext.ok) {
       state.status = 'error';
